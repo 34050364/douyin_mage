@@ -15,7 +15,10 @@ import {
   LogOut,
   MessageCircle,
   Music,
+  Pause,
   Play,
+  Plus,
+  Radio,
   RefreshCw,
   Search,
   Settings,
@@ -45,6 +48,10 @@ const DEFAULT_SETTINGS = {
   proxy: "",
   cookies: {},
   tikhub: { api_key: "" },
+  live_max_duration_seconds: 0,
+  live_idle_timeout_seconds: 30,
+  live_mp4_mode: "fast",
+  search_provider: "local",
 };
 
 if (!window.desktop) {
@@ -90,6 +97,7 @@ if (!window.desktop) {
 
 const TABS = [
   { id: "me", label: "我的抖音", icon: UserCircle },
+  { id: "live", label: "直播录制", icon: Radio },
   { id: "download", label: "下载", icon: Download },
   { id: "search", label: "搜索", icon: Search },
   { id: "history", label: "任务", icon: History },
@@ -102,6 +110,7 @@ function statusText(status) {
   return {
     pending: "等待中",
     running: "下载中",
+    canceling: "正在停止",
     success: "完成",
     failed: "失败",
     canceled: "已停止",
@@ -111,7 +120,9 @@ function statusText(status) {
 function statusIcon(status) {
   if (status === "success") return <CheckCircle2 size={16} />;
   if (status === "failed") return <XCircle size={16} />;
-  if (status === "running") return <Loader2 size={16} className="spin" />;
+  if (status === "running" || status === "canceling") {
+    return <Loader2 size={16} className="spin" />;
+  }
   return <Activity size={16} />;
 }
 
@@ -122,7 +133,14 @@ async function api(path, options = {}) {
     ...options,
   });
   if (!response.ok) {
-    throw new Error(await response.text());
+    const text = await response.text();
+    try {
+      const payload = JSON.parse(text);
+      throw new Error(payload.detail || text);
+    } catch (error) {
+      if (error instanceof SyntaxError) throw new Error(text);
+      throw error;
+    }
   }
   return response.json();
 }
@@ -242,7 +260,9 @@ function DownloadPanel({ jobs, refreshJobs, setTab, settings }) {
     }
   }
 
-  const running = jobs.filter((job) => job.status === "running" || job.status === "pending").length;
+  const running = jobs.filter(
+    (job) => job.status === "running" || job.status === "pending" || job.status === "canceling",
+  ).length;
   const done = jobs.filter((job) => job.status === "success").length;
   const modeLabel = {
     auto: "自动识别",
@@ -296,7 +316,7 @@ function DownloadPanel({ jobs, refreshJobs, setTab, settings }) {
           </label>
         </div>
         <div className="download-summary">
-          {modeLabel} · {Number(downloadLimit || 0) > 0 ? `最多 ${downloadLimit} 条` : "数量不限"} · {qualityText(quality)}
+          {`${modeLabel} · ${Number(downloadLimit || 0) > 0 ? `最多 ${downloadLimit} 条` : "数量不限"} · ${qualityText(quality)}`}
         </div>
         <textarea
           value={input}
@@ -330,6 +350,433 @@ function DownloadPanel({ jobs, refreshJobs, setTab, settings }) {
           <span>已完成</span>
           <strong>{done}</strong>
         </div>
+      </div>
+    </section>
+  );
+}
+
+function liveMonitorStatusText(status) {
+  return {
+    waiting: "等待检查",
+    offline: "未开播",
+    live: "已开播",
+    recording: "录制中",
+    error: "检查失败",
+    paused: "已暂停",
+  }[status] || "等待检查";
+}
+
+function liveJobStatusText(status) {
+  return {
+    pending: "等待录制",
+    running: "录制中",
+    canceling: "正在停止",
+    success: "录制完成",
+    failed: "录制失败",
+    canceled: "已停止",
+  }[status] || statusText(status);
+}
+
+function formatElapsed(value, now = Date.now()) {
+  if (!value) return "刚刚开始";
+  const startedAt = new Date(value).getTime();
+  if (Number.isNaN(startedAt)) return "刚刚开始";
+  const totalSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function extractRoomId(url = "") {
+  const match = String(url).match(/live\.douyin\.com\/(\d+)/i);
+  return match?.[1] || "";
+}
+
+function parseLiveDetail(detail = "") {
+  const text = String(detail || "");
+  const leadingText = text.split(" · ")[0] || "";
+  const filename = /\.[a-z0-9]+$/i.test(leadingText) ? leadingText : "";
+  const segmentMatch = leadingText.match(/_(\d{3})(?:\.[a-z0-9]+)?$/i) || text.match(/第\s*(\d+)\s*段/);
+  return {
+    filename,
+    segment: segmentMatch ? `第 ${Number(segmentMatch[1])} 段` : "",
+  };
+}
+
+function inferLiveAuthorFromFilename(filename = "", roomId = "") {
+  const name = String(filename)
+    .replace(/\.[a-z0-9]+$/i, "")
+    .replace(/_\d{3}$/i, "")
+    .replace(roomId ? new RegExp(`_${roomId}$`) : /$/, "")
+    .replace(/^\d{4}-\d{2}-\d{2}_\d{4}_/, "")
+    .trim();
+  return name || "";
+}
+
+function LivePanel({ jobs, refreshJobs, setTab, settings }) {
+  const [input, setInput] = useState("");
+  const [identified, setIdentified] = useState(null);
+  const [monitors, setMonitors] = useState([]);
+  const [intervalSeconds, setIntervalSeconds] = useState(60);
+  const [loading, setLoading] = useState("");
+  const [message, setMessage] = useState("");
+  const [now, setNow] = useState(() => Date.now());
+  const liveJobs = jobs.filter((job) => job.options?.mode === "live");
+  const activeJobs = liveJobs.filter((job) =>
+    ["pending", "running", "canceling"].includes(job.status),
+  );
+
+  async function refreshMonitors() {
+    try {
+      const data = await api("/api/v1/live-monitors");
+      setMonitors(data.monitors || []);
+    } catch {
+      // backend may still be starting
+    }
+  }
+
+  usePolling(true, refreshMonitors, 5000);
+
+  useEffect(() => {
+    if (activeJobs.length === 0) return undefined;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [activeJobs.length]);
+
+  useEffect(() => {
+    const value = input.trim();
+    setIdentified(null);
+    if (!value) {
+      setLoading("");
+      return undefined;
+    }
+    let canceled = false;
+    const timer = window.setTimeout(async () => {
+      setLoading("identify");
+      try {
+        const result = await api("/api/v1/live/identify", {
+          method: "POST",
+          body: JSON.stringify({ value }),
+        });
+        if (!canceled) setIdentified(result);
+      } catch (error) {
+        if (!canceled) setMessage(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (!canceled) setLoading("");
+      }
+    }, 500);
+    return () => {
+      canceled = true;
+      window.clearTimeout(timer);
+    };
+  }, [input]);
+
+  async function paste() {
+    setInput(await navigator.clipboard.readText());
+  }
+
+  async function submitIdentified() {
+    if (!identified) {
+      setMessage("请先输入并识别抖音直播间或主播主页");
+      return;
+    }
+    setLoading("submit");
+    setMessage("");
+    try {
+      if (identified.action === "record") {
+        await api("/api/v1/download", {
+          method: "POST",
+          body: JSON.stringify({
+            url: identified.resolved_url,
+            mode: "live",
+            live_max_duration_seconds: Number(settings.live_max_duration_seconds || 0),
+            live_idle_timeout_seconds: Number(settings.live_idle_timeout_seconds || 30),
+            live_mp4_mode: settings.live_mp4_mode || "fast",
+          }),
+        });
+        setMessage("直播录制已启动");
+        await refreshJobs();
+      } else {
+        await api("/api/v1/live-monitors", {
+          method: "POST",
+          body: JSON.stringify({
+            profile_url: identified.resolved_url,
+            interval_seconds: Number(intervalSeconds),
+            live_max_duration_seconds: Number(settings.live_max_duration_seconds || 0),
+            live_idle_timeout_seconds: Number(settings.live_idle_timeout_seconds || 30),
+            live_mp4_mode: settings.live_mp4_mode || "fast",
+          }),
+        });
+        setMessage("主播已加入长期监控");
+        await refreshMonitors();
+      }
+      setInput("");
+      setIdentified(null);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoading("");
+    }
+  }
+
+  async function checkNow(monitorId) {
+    setLoading(`check:${monitorId}`);
+    try {
+      await api(`/api/v1/live-monitors/${monitorId}/check`, { method: "POST" });
+      await Promise.all([refreshMonitors(), refreshJobs()]);
+    } finally {
+      setLoading("");
+    }
+  }
+
+  async function toggle(monitor) {
+    setLoading(`toggle:${monitor.monitor_id}`);
+    try {
+      await api(`/api/v1/live-monitors/${monitor.monitor_id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: !monitor.enabled }),
+      });
+      await refreshMonitors();
+    } finally {
+      setLoading("");
+    }
+  }
+
+  async function remove(monitorId) {
+    setLoading(`remove:${monitorId}`);
+    try {
+      await api(`/api/v1/live-monitors/${monitorId}`, { method: "DELETE" });
+      await refreshMonitors();
+    } finally {
+      setLoading("");
+    }
+  }
+
+  async function stop(jobId) {
+    await api(`/api/v1/jobs/${jobId}/cancel`, { method: "POST" });
+    await refreshJobs();
+  }
+
+  return (
+    <section className="panel live-page">
+      <div className="panel-header">
+        <div>
+          <h2>直播录制</h2>
+        </div>
+        <button className="button ghost" type="button" onClick={() => setTab("history")}>
+          <History size={16} />
+          全部任务
+        </button>
+      </div>
+
+      <div className="live-record-form">
+        <textarea
+          className="live-url-input"
+          value={input}
+          onChange={(event) => {
+            setInput(event.target.value);
+            setMessage("");
+          }}
+          placeholder="粘贴直播间、主播主页、短链接或整段抖音分享文案"
+          spellCheck={false}
+        />
+        <div className={`live-identify-result ${identified ? identified.kind : ""}`}>
+          {loading === "identify" && (
+            <>
+              <Loader2 size={16} className="spin" />
+              正在识别链接
+            </>
+          )}
+          {!loading && !identified && !input.trim() && "等待粘贴抖音链接"}
+          {!loading && identified?.action === "record" && (
+            <>
+              <Radio size={16} />
+              已识别直播间，将立即开始录制
+            </>
+          )}
+          {!loading && identified?.action === "monitor" && (
+            <>
+              <UserCircle size={16} />
+              已识别主播主页，将持续监控开播
+            </>
+          )}
+        </div>
+        {identified?.nickname && (
+          <div className="identified-account">
+            {identified.avatar ? <img src={identified.avatar} alt="" /> : <UserCircle size={24} />}
+            <strong>{identified.nickname}</strong>
+          </div>
+        )}
+        {identified?.action === "monitor" && (
+          <label className="live-interval">
+            检查间隔
+            <select
+              value={intervalSeconds}
+              onChange={(event) => setIntervalSeconds(Number(event.target.value))}
+            >
+              <option value={30}>30 秒</option>
+              <option value={60}>60 秒</option>
+              <option value={120}>2 分钟</option>
+              <option value={300}>5 分钟</option>
+            </select>
+          </label>
+        )}
+        <div className="actions">
+          <button className="button ghost" type="button" onClick={paste}>
+            <ClipboardPaste size={17} />
+            粘贴
+          </button>
+          <button
+            className="button primary"
+            type="button"
+            onClick={submitIdentified}
+            disabled={!identified || loading === "submit"}
+          >
+            {loading === "submit" ? (
+              <Loader2 size={17} className="spin" />
+            ) : identified?.action === "monitor" ? (
+              <Plus size={17} />
+            ) : (
+              <Radio size={17} />
+            )}
+            {!identified
+              ? "等待识别"
+              : identified.action === "monitor"
+                ? "添加监控"
+                : "开始录制"}
+          </button>
+        </div>
+      </div>
+      {message && <div className="notice compact">{message}</div>}
+
+      <div className="live-section-header">
+        <strong>正在录制</strong>
+        <span>{activeJobs.length} 个任务</span>
+      </div>
+      <div className="table live-job-list">
+        {activeJobs.length === 0 && <div className="empty-state">当前没有正在录制的直播</div>}
+        {activeJobs.map((job) => {
+          const detail = job.progress?.detail || "";
+          const roomId = extractRoomId(job.url);
+          const parsedDetail = parseLiveDetail(detail || job.progress?.step);
+          const monitor = monitors.find((item) => item.current_live_url === job.url);
+          const title =
+            job.progress?.author ||
+            monitor?.nickname ||
+            inferLiveAuthorFromFilename(parsedDetail.filename, roomId) ||
+            (roomId ? `直播间 ${roomId}` : "抖音直播");
+          const elapsed = formatElapsed(job.started_at || job.created_at, now);
+          const meta = [
+            `已录制 ${elapsed}`,
+            parsedDetail.segment,
+            "30 分钟 / 2 GB 自动分段",
+          ].filter(Boolean);
+          return (
+            <div className="live-job-row" key={job.job_id}>
+              <div className={`status ${job.status}`}>
+                {statusIcon(job.status)}
+                <span>{liveJobStatusText(job.status)}</span>
+              </div>
+              <div className="live-job-main">
+                <div className="live-job-title">
+                  <strong>{title}</strong>
+                  <span>{meta.join(" · ")}</span>
+                </div>
+                <span>{job.url}</span>
+                <small>
+                  {parsedDetail.filename
+                    ? `保存为：${parsedDetail.filename}`
+                    : job.progress?.step || "正在准备录制"}
+                </small>
+              </div>
+              <button
+                className="icon-button danger"
+                type="button"
+                title="停止录制"
+                onClick={() => stop(job.job_id)}
+                disabled={job.status === "canceling"}
+              >
+                {job.status === "canceling" ? <Loader2 size={16} className="spin" /> : <Square size={16} />}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="live-section-header">
+        <strong>监控账号</strong>
+        <div className="section-actions">
+          <span>{monitors.length} 个账号</span>
+          <button className="icon-button" type="button" title="刷新监控状态" onClick={refreshMonitors}>
+            <RefreshCw size={16} />
+          </button>
+        </div>
+      </div>
+      <div className="monitor-list">
+        {monitors.length === 0 && <div className="empty-state">还没有直播监控账号</div>}
+        {monitors.map((monitor) => {
+          const checking = loading === `check:${monitor.monitor_id}`;
+          const status = monitor.enabled ? monitor.status : "paused";
+          const monitorMeta = [
+            monitor.last_checked_at
+              ? `最近检查 ${formatHistoryTime(monitor.last_checked_at)}`
+              : "尚未检查",
+            monitor.current_live_url ? `直播间 ${extractRoomId(monitor.current_live_url) || monitor.current_live_url}` : "",
+            monitor.interval_seconds ? `每 ${monitor.interval_seconds} 秒检查` : "",
+          ].filter(Boolean);
+          return (
+            <article className="monitor-row" key={monitor.monitor_id}>
+              <div className="monitor-avatar">
+                {monitor.avatar ? <img src={monitor.avatar} alt="" /> : <UserCircle size={28} />}
+                <span className={`live-dot ${status}`} />
+              </div>
+              <div className="monitor-main">
+                <div className="monitor-title">
+                  <strong>{monitor.nickname || "未命名账号"}</strong>
+                  <span className={`monitor-status ${status}`}>
+                    {liveMonitorStatusText(status)}
+                  </span>
+                </div>
+                <span>{monitor.profile_url}</span>
+                <small>
+                  {monitorMeta.join(" · ")}
+                  {monitor.last_error ? ` · ${monitor.last_error}` : ""}
+                </small>
+              </div>
+              <div className="monitor-actions">
+                <button
+                  className="icon-button"
+                  type="button"
+                  title="立即检查"
+                  onClick={() => checkNow(monitor.monitor_id)}
+                  disabled={checking || !monitor.enabled}
+                >
+                  <RefreshCw size={16} className={checking ? "spin" : ""} />
+                </button>
+                <button
+                  className="icon-button"
+                  type="button"
+                  title={monitor.enabled ? "暂停监控" : "启用监控"}
+                  onClick={() => toggle(monitor)}
+                >
+                  {monitor.enabled ? <Pause size={16} /> : <Play size={16} />}
+                </button>
+                <button
+                  className="icon-button danger"
+                  type="button"
+                  title="移除监控"
+                  onClick={() => remove(monitor.monitor_id)}
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            </article>
+          );
+        })}
       </div>
     </section>
   );
@@ -404,9 +851,31 @@ function downloadModeText(mode) {
     like: "喜欢作品",
     mix: "合集作品",
     music: "音乐作品",
+    live: "直播录制",
     collect: "收藏作品",
     collectmix: "收藏合集",
   }[mode] || "自动识别";
+}
+
+function jobOptionsText(options = {}) {
+  if (options.mode === "live") {
+    const maxDuration = Number(options.live_max_duration_seconds || 0);
+    const idleTimeout = Number(options.live_idle_timeout_seconds || 30);
+    const mp4Mode = options.live_mp4_mode === "compatible" ? "兼容 MP4" : "快速 MP4";
+    return [
+      downloadModeText(options.mode),
+      maxDuration > 0 ? `最多 ${Math.round(maxDuration / 60)} 分钟` : "直到主播下播",
+      "30 分钟 / 2 GB 自动分段",
+      mp4Mode,
+      `空闲 ${idleTimeout} 秒停止`,
+    ].join(" · ");
+  }
+  return [
+    downloadModeText(options.mode),
+    Number(options.limit || 0) > 0 ? `最多 ${options.limit} 条` : "数量不限",
+    qualityText(options.quality),
+    options.incremental ? "跳过已下载" : "",
+  ].filter(Boolean).join(" · ");
 }
 
 function qualityText(quality) {
@@ -432,9 +901,8 @@ function AbilityBadge({ ability }) {
   );
 }
 
-function SearchPanel({ refreshJobs, setTab }) {
+function SearchPanel({ refreshJobs, setTab, settings }) {
   const [keyword, setKeyword] = useState("");
-  const [provider, setProvider] = useState("local");
   const [sortType, setSortType] = useState(0);
   const [publishTime, setPublishTime] = useState(0);
   const [pageSize, setPageSize] = useState(20);
@@ -447,6 +915,8 @@ function SearchPanel({ refreshJobs, setTab }) {
   const [message, setMessage] = useState("");
   const [searchHistory, setSearchHistory] = useState(loadSearchHistory);
   const [activeHistoryId, setActiveHistoryId] = useState("");
+  const provider = settings?.search_provider === "tikhub" ? "tikhub" : "local";
+  const tikhubApiKey = settings?.tikhub?.api_key || "";
 
   function updateSearchHistory(updater) {
     setSearchHistory((previous) => {
@@ -468,7 +938,6 @@ function SearchPanel({ refreshJobs, setTab }) {
 
   function restoreSearch(entry) {
     setKeyword(entry.keyword || "");
-    setProvider(entry.provider || "local");
     setSortType(Number(entry.sortType || 0));
     setPublishTime(Number(entry.publishTime || 0));
     setPageSize(Number(entry.pageSize || 20));
@@ -496,6 +965,10 @@ function SearchPanel({ refreshJobs, setTab }) {
       setMessage("请输入搜索关键词");
       return;
     }
+    if (provider === "tikhub" && !tikhubApiKey.trim()) {
+      setMessage("请先在设置里填写 TikHub API Key，或切换为本地搜索");
+      return;
+    }
     setSearching(true);
     setMessage("");
     try {
@@ -504,6 +977,7 @@ function SearchPanel({ refreshJobs, setTab }) {
         body: JSON.stringify({
           keyword: query,
           provider,
+          tikhub_api_key: provider === "tikhub" ? tikhubApiKey : "",
           offset: append ? nextOffset : 0,
           count: pageSize,
           sort_type: sortType,
@@ -646,10 +1120,6 @@ function SearchPanel({ refreshJobs, setTab }) {
             placeholder="输入关键词，例如：门店获客"
           />
         </div>
-        <select value={provider} onChange={(event) => setProvider(event.target.value)}>
-          <option value="local">本地搜索</option>
-          <option value="tikhub">TikHub（计费）</option>
-        </select>
         <select value={sortType} onChange={(event) => setSortType(Number(event.target.value))}>
           <option value={0}>综合排序</option>
           <option value={1}>最多点赞</option>
@@ -818,6 +1288,26 @@ function SearchPanel({ refreshJobs, setTab }) {
 function JobsPanel({ jobs, refreshJobs }) {
   const [retrying, setRetrying] = useState(() => new Set());
   const [message, setMessage] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function handleRefreshJobs() {
+    if (refreshing) return;
+    setRefreshing(true);
+    setMessage("正在刷新任务列表...");
+    try {
+      const nextJobs = await refreshJobs();
+      if (!Array.isArray(nextJobs)) {
+        setMessage("刷新失败：后台服务暂时没有响应。");
+        return;
+      }
+      const count = Array.isArray(nextJobs) ? nextJobs.length : jobs.length;
+      setMessage(`已刷新，当前共有 ${count} 个任务。`);
+    } catch (error) {
+      setMessage(error instanceof Error ? `刷新失败：${error.message}` : "刷新失败，请稍后再试。");
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   async function stopJob(jobId) {
     await api(`/api/v1/jobs/${jobId}/cancel`, { method: "POST" });
@@ -843,6 +1333,23 @@ function JobsPanel({ jobs, refreshJobs }) {
     }
   }
 
+  async function openJobOutput(job) {
+    let outputDir = job.progress?.output_dir;
+    if (!outputDir) {
+      try {
+        const data = await api(`/api/v1/jobs/${job.job_id}/output-dir`);
+        outputDir = data.output_dir;
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : "这个任务还没有记录下载目录");
+        return;
+      }
+    }
+    const result = await window.desktop.openPath(outputDir);
+    if (result && result !== "ok") {
+      setMessage(`无法打开下载目录：${result}`);
+    }
+  }
+
   function progressInfo(job) {
     const progress = job.progress || {};
     const total = Number(progress.total || job.total || 0);
@@ -863,6 +1370,7 @@ function JobsPanel({ jobs, refreshJobs }) {
       done,
       percent: Math.min(100, Math.max(0, percent)),
       author: progress.author || "",
+      outputDir: progress.output_dir || "",
       failures: Array.isArray(progress.failures) ? progress.failures : [],
     };
   }
@@ -874,9 +1382,9 @@ function JobsPanel({ jobs, refreshJobs }) {
           <div className="section-kicker">下载任务</div>
           <h2>最近任务</h2>
         </div>
-        <button className="button ghost" type="button" onClick={refreshJobs}>
-          <RefreshCw size={16} />
-          刷新
+        <button className="button ghost" type="button" onClick={handleRefreshJobs} disabled={refreshing}>
+          <RefreshCw size={16} className={refreshing ? "spin" : ""} />
+          {refreshing ? "刷新中" : "刷新"}
         </button>
       </div>
       {message && <div className="notice compact">{message}</div>}
@@ -886,14 +1394,32 @@ function JobsPanel({ jobs, refreshJobs }) {
         ) : (
           jobs.map((job) => {
             const progress = progressInfo(job);
-            const progressLabel = progress.total
-              ? `${progress.done}/${progress.total} · ${progress.percent}%`
-              : progress.detail || "准备中";
+            const progressLabel =
+              job.status === "canceling"
+                ? `转码 ${progress.percent}%`
+                : job.status === "canceled" && progress.percent === 100
+                  ? "文件已保存"
+                  : progress.total
+                    ? `${progress.done}/${progress.total} · ${progress.percent}%`
+                    : progress.detail || "准备中";
             return (
-              <div className="job-row" key={job.job_id}>
+              <div
+                className="job-row clickable"
+                key={job.job_id}
+                role="button"
+                tabIndex={0}
+                title={progress.outputDir ? `打开下载目录：${progress.outputDir}` : "打开下载目录"}
+                onClick={() => openJobOutput(job)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    openJobOutput(job);
+                  }
+                }}
+              >
                 <div className={`job-status ${job.status}`}>
                   {statusIcon(job.status)}
-                  {statusText(job.status)}
+                  {job.options?.mode === "live" ? liveJobStatusText(job.status) : statusText(job.status)}
                 </div>
                 <div className="job-url" title={job.url}>
                   {job.url}
@@ -908,7 +1434,10 @@ function JobsPanel({ jobs, refreshJobs }) {
                       className="icon-button stop"
                       type="button"
                       title="停止任务"
-                      onClick={() => stopJob(job.job_id)}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        stopJob(job.job_id);
+                      }}
                     >
                       <Square size={14} />
                     </button>
@@ -919,7 +1448,10 @@ function JobsPanel({ jobs, refreshJobs }) {
                       type="button"
                       title="重试失败项"
                       disabled={retrying.has(job.job_id)}
-                      onClick={() => retryFailed(job.job_id)}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        retryFailed(job.job_id);
+                      }}
                     >
                       <RefreshCw
                         size={14}
@@ -931,10 +1463,7 @@ function JobsPanel({ jobs, refreshJobs }) {
                 <div className="job-progress">
                   {job.options && (
                     <div className="job-options">
-                      {downloadModeText(job.options.mode)}
-                      {Number(job.options.limit || 0) > 0 ? ` · 最多 ${job.options.limit} 条` : " · 数量不限"}
-                      {` · ${qualityText(job.options.quality)}`}
-                      {job.options.incremental ? " · 跳过已下载" : ""}
+                      {jobOptionsText(job.options)}
                     </div>
                   )}
                   <div className="progress-meta">
@@ -1421,7 +1950,6 @@ function MyDouyinPanel({ settings, cookieStatus, login, refreshJobs, setTab, vis
       <div className="panel-header">
         <div>
           <div className="section-kicker">当前登录账号</div>
-          <h2>我的抖音</h2>
         </div>
         <button className="button ghost" type="button" onClick={refreshCurrent} disabled={!canUse || !!loading}>
           <RefreshCw size={16} className={loading ? "spin" : ""} />
@@ -1634,6 +2162,13 @@ function SettingsPanel({
     }));
   }
 
+  function updateTikhub(key, value) {
+    setDraft((prev) => ({
+      ...prev,
+      tikhub: { ...(prev.tikhub || {}), [key]: value },
+    }));
+  }
+
   async function choosePath() {
     const selected = await window.desktop.chooseDirectory();
     if (selected) update("path", selected);
@@ -1707,6 +2242,78 @@ function SettingsPanel({
             {label}
           </label>
         ))}
+      </div>
+
+      <div className="settings-card wide">
+        <div className="section-kicker">搜索</div>
+        <div className="live-settings-grid">
+          <label>
+            搜索来源
+            <select
+              value={draft.search_provider || "local"}
+              onChange={(event) => update("search_provider", event.target.value)}
+            >
+              <option value="local">本地搜索</option>
+              <option value="tikhub">TikHub 搜索</option>
+            </select>
+          </label>
+          <label>
+            TikHub API Key
+            <input
+              type="password"
+              value={draft.tikhub?.api_key || ""}
+              onChange={(event) => updateTikhub("api_key", event.target.value)}
+              placeholder="选择 TikHub 搜索时填写"
+            />
+          </label>
+          <p className="settings-help">
+            默认使用本地搜索；切换 TikHub 搜索时会使用这里保存的 API Key。
+          </p>
+        </div>
+      </div>
+
+      <div className="settings-card wide">
+        <div className="section-kicker">直播</div>
+        <div className="live-settings-grid">
+          <label>
+            最长录制
+            <select
+              value={draft.live_max_duration_seconds ?? 0}
+              onChange={(event) => update("live_max_duration_seconds", Number(event.target.value))}
+            >
+              <option value={0}>直到下播</option>
+              <option value={1800}>30 分钟</option>
+              <option value={3600}>1 小时</option>
+              <option value={7200}>2 小时</option>
+              <option value={14400}>4 小时</option>
+            </select>
+          </label>
+          <label>
+            断流停止
+            <select
+              value={draft.live_idle_timeout_seconds ?? 30}
+              onChange={(event) => update("live_idle_timeout_seconds", Number(event.target.value))}
+            >
+              <option value={15}>15 秒</option>
+              <option value={30}>30 秒</option>
+              <option value={60}>60 秒</option>
+              <option value={120}>120 秒</option>
+            </select>
+          </label>
+          <label>
+            MP4 生成方式
+            <select
+              value={draft.live_mp4_mode || "fast"}
+              onChange={(event) => update("live_mp4_mode", event.target.value)}
+            >
+              <option value="fast">快速转 MP4（推荐）</option>
+              <option value="compatible">兼容转 MP4</option>
+            </select>
+          </label>
+          <p className="settings-help">
+            快速模式不重新编码；如生成的 MP4 无法播放，请切换为兼容模式。
+          </p>
+        </div>
       </div>
 
       <div className="settings-card wide">
@@ -1793,9 +2400,12 @@ function App() {
   const refreshJobs = async () => {
     try {
       const data = await api("/api/v1/jobs");
-      setJobs((data.jobs || []).slice().reverse());
+      const nextJobs = (data.jobs || []).slice().reverse();
+      setJobs(nextJobs);
+      return nextJobs;
     } catch {
       // backend may still be booting
+      return null;
     }
   };
 
@@ -1880,6 +2490,14 @@ function App() {
     <div className="app">
       <Sidebar tab={tab} setTab={setTab} health={health} />
       <main className="content">
+        {tab === "live" && (
+          <LivePanel
+            jobs={jobs}
+            refreshJobs={refreshJobs}
+            setTab={setTab}
+            settings={settings}
+          />
+        )}
         {tab === "download" && (
           <DownloadPanel
             jobs={jobs}
@@ -1889,7 +2507,7 @@ function App() {
           />
         )}
         <div className={`tab-view ${tab === "search" ? "active" : ""}`}>
-          <SearchPanel refreshJobs={refreshJobs} setTab={setTab} />
+          <SearchPanel refreshJobs={refreshJobs} setTab={setTab} settings={settings} />
         </div>
         <div className={`tab-view ${tab === "me" ? "active" : ""}`}>
           <MyDouyinPanel

@@ -50,6 +50,7 @@ function renderConfig(settings) {
   const retryTimes = Number(settings.retry_times || 3);
   const rateLimit = Number(settings.rate_limit || 2);
   const cookies = settings.cookies || {};
+  const tikhub = settings.tikhub || {};
 
   return `link: []
 path: "${yamlEscape(downloadPath)}"
@@ -98,10 +99,15 @@ comments:
   include_replies: false
   max_comments: 0
   page_size: 20
+search:
+  provider: "${yamlEscape(settings.search_provider || "local")}"
+tikhub:
+  api_key: "${yamlEscape(tikhub.api_key || "")}"
 live:
-  max_duration_seconds: 0
+  max_duration_seconds: ${Number(settings.live_max_duration_seconds || 0)}
   chunk_size: 65536
-  idle_timeout_seconds: 30
+  idle_timeout_seconds: ${Number(settings.live_idle_timeout_seconds || 30)}
+  mp4_mode: "${yamlEscape(settings.live_mp4_mode || "fast")}"
 server:
   max_jobs: 500
   job_ttl_seconds: 86400
@@ -124,7 +130,13 @@ cookies:
 async function readSettings() {
   const file = path.join(app.getPath("userData"), "settings.json");
   try {
-    return JSON.parse(await fs.readFile(file, "utf8"));
+    const saved = JSON.parse(await fs.readFile(file, "utf8"));
+    return {
+      live_mp4_mode: "fast",
+      search_provider: "local",
+      ...saved,
+      tikhub: { api_key: "", ...(saved.tikhub || {}) },
+    };
   } catch {
     return {
       path: defaultDownloadPath(),
@@ -137,6 +149,11 @@ async function readSettings() {
       avatar: false,
       json: true,
       number_post: 0,
+      live_max_duration_seconds: 0,
+      live_idle_timeout_seconds: 30,
+      live_mp4_mode: "fast",
+      search_provider: "local",
+      tikhub: { api_key: "" },
       proxy: "",
       cookies: {},
     };
