@@ -37,8 +37,22 @@ npm start
 ```text
 %APPDATA%/douyin-desktop-lite/config.yml
 %APPDATA%/douyin-desktop-lite/settings.json
-%APPDATA%/douyin-desktop-lite/runtime.log
+%APPDATA%/douyin-desktop-lite/logs/app.jsonl
+%APPDATA%/douyin-desktop-lite/logs/backend.jsonl
+%APPDATA%/douyin-desktop-lite/logs/renderer.jsonl
+%APPDATA%/douyin-desktop-lite/logs/error.jsonl
 ```
+
+## 日志排查
+
+桌面端日志采用 JSONL 结构化格式，单行就是一条事件，便于搜索、过滤和后续导入日志平台。
+
+- `app.jsonl`：应用启动、窗口状态、IPC 调用耗时、设置读写等主进程事件
+- `backend.jsonl`：Python 后端标准输出和错误输出
+- `renderer.jsonl`：前端页面异常、接口失败和慢请求
+- `error.jsonl`：所有错误级别事件的汇总
+
+日志文件超过约 5MB 会自动滚动成带时间戳的归档文件。出于本项目的安全操作约束，程序不会自动批量删除旧日志。
 
 ## 当前边界
 
